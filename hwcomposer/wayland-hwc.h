@@ -173,6 +173,9 @@ struct surface_context {
     void set_display_frame(hwc_rect_t rect, double scale_x, double scale_y);
 };
 
+// Serializes configure-driven resizes with commits of the existing framebuffer.
+std::unique_lock<std::mutex> lock_window_geometry();
+
 struct window {
     struct layer : public surface_context {
         struct wl_subsurface *subsurface;
@@ -211,6 +214,11 @@ struct window {
     std::string taskID;
 
     std::atomic<bool> configured;
+    int32_t configure_width, configure_height;
+    int32_t geometry_width, geometry_height;
+    bool opaque_background;
+    struct wl_surface *framebuffer_surface;
+    struct wp_viewport *framebuffer_viewport;
 
     // Reset every hwc_set cycle
     struct wl_region* input_region;
@@ -224,6 +232,7 @@ struct window {
     window::layer &get_next_layer();
     window::layer &create_new_layer();
     void reset_per_set_state();
+    void set_geometry(int32_t width, int32_t height);
 
     void minimize();
     void set_maximize(bool enabled);

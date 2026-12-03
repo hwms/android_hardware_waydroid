@@ -122,15 +122,42 @@ void snapshot_inactive_app_window(struct display *display, struct window *window
     window->last_layer_buffer = nullptr;
 }
 
+// Keep configure callbacks and HWC commits for the same surface ordered. Do not
+// take windowsMutex here: window::create() can roundtrip while holding it.
+static std::mutex window_geometry_mutex;
+static std::unordered_map<const void *, struct window *> configure_windows;
+
+std::unique_lock<std::mutex> lock_window_geometry() {
+    return std::unique_lock(window_geometry_mutex);
+}
+
+static struct window *configure_window(const void *proxy) {
+    auto it = configure_windows.find(proxy);
+    return it != configure_windows.end() ? it->second : nullptr;
+}
+
+static bool apply_window_configure(struct window *window, int32_t width, int32_t height);
+static void invalidate(struct display *display);
+
 static void
-xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
-                 uint32_t serial)
+xdg_surface_handle_configure(void *, struct xdg_surface *surface, uint32_t serial)
 {
-    auto window = static_cast<struct window *>(data);
+    struct display *display = nullptr;
+    {
+        auto lock = lock_window_geometry();
+        auto window = configure_window(surface);
+        if (!window)
+            return;
 
-    xdg_surface_ack_configure(surface, serial);
-
-    window->configured = true;
+        xdg_surface_ack_configure(surface, serial);
+        if (apply_window_configure(window, window->configure_width, window->configure_height))
+            display = window->display;
+        window->configure_width = 0;
+        window->configure_height = 0;
+        window->configured = true;
+    }
+    if (display)
+        invalidate(display);
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {
@@ -304,39 +331,44 @@ handle_hotplug_timer(struct display *display) {
     invalidate(display);
 }
 
-static void
-xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
-                              int32_t width, int32_t height,
-                              struct wl_array *)
+// Called with the geometry lock and, for xdg-shell, after acknowledging the
+// configure serial. Ignore a size the compositor left unspecified.
+static bool
+apply_window_configure(struct window *window, int32_t width, int32_t height)
 {
-    struct window *window = (struct window *)data;
-    struct display *display = window->display;
+    if (width <= 1 || height <= 1)
+        return false;
 
-    if (width <= 1 || height <= 1) {
-		/* Compositor is deferring to us */
-        /* or invalid during calibration */
-		return;
-	}
+    auto display = window->display;
+    auto lock = lock_resize(display);
+    display->req_width = width;
+    display->req_height = height;
+    if (!display->width || !display->height)
+        return false; // Initial calibration in window::create() uses the hints.
 
-    bool refresh = false;
-    {
-        auto lock = lock_resize(display);
-        display->req_width = width;
-        display->req_height = height;
-        if (display->height && display->width) {
-            int old_width = display->width;
-            int old_height = display->height;
-            choose_width_height(display, width, height);
-            if (display->wm_base)
-                xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
-            if (display->width != old_width || display->height != old_height) {
-                update_window_pixel_size(display);
-                refresh = request_hotplug(display);
-            }
-        }
+    const int old_width = display->width;
+    const int old_height = display->height;
+    choose_width_height(display, width, height);
+    // New windows still have to install their background buffer and regions.
+    if (window->geometry_width > 0)
+        window->set_geometry(display->width, display->height);
+    if (display->width == old_width && display->height == old_height)
+        return false;
+
+    update_window_pixel_size(display);
+    return request_hotplug(display);
+}
+
+static void
+xdg_toplevel_handle_configure(void *, struct xdg_toplevel *toplevel,
+                              int32_t width, int32_t height, struct wl_array *)
+{
+    auto lock = lock_window_geometry();
+    if (auto window = configure_window(toplevel)) {
+        // Role-specific state applies only at the following xdg_surface.configure.
+        window->configure_width = width;
+        window->configure_height = height;
     }
-    if (refresh)
-        invalidate(display);
 }
 
 static void
@@ -386,31 +418,20 @@ shell_surface_ping(void *, struct wl_shell_surface *shell_surface, uint32_t seri
 }
 
 void
-shell_surface_configure(void *data, struct wl_shell_surface *, uint32_t, int32_t width, int32_t height)
+shell_surface_configure(void *, struct wl_shell_surface *surface, uint32_t, int32_t width, int32_t height)
 {
-    struct window *window = (struct window *)data;
-    struct display *display = window->display;
-
-    window->configured = true;
-
-    bool refresh = false;
+    struct display *display = nullptr;
     {
-        auto lock = lock_resize(display);
-        if (width > 1 && height > 1) {
-            display->req_width = width;
-            display->req_height = height;
-        }
-        if (display->height && display->width && width > 1 && height > 1) {
-            int old_width = display->width;
-            int old_height = display->height;
-            choose_width_height(display, width, height);
-            if (display->width != old_width || display->height != old_height) {
-                update_window_pixel_size(display);
-                refresh = request_hotplug(display);
-            }
-        }
+        auto lock = lock_window_geometry();
+        auto window = configure_window(surface);
+        if (!window)
+            return;
+
+        if (apply_window_configure(window, width, height))
+            display = window->display;
+        window->configured = true;
     }
-    if (refresh)
+    if (display)
         invalidate(display);
 }
 
@@ -547,6 +568,7 @@ void window::set_app_id(std::string appID) {
 }
 
 void window::minimize() {
+    auto lock = lock_window_geometry();
     if (xdg_toplevel) {
         xdg_toplevel_set_minimized(xdg_toplevel);
         wl_surface_commit(surface); // unclear if this is required
@@ -555,6 +577,12 @@ void window::minimize() {
 }
 
 window::~window() {
+    {
+        auto lock = lock_window_geometry();
+        configure_windows.erase(xdg_toplevel);
+        configure_windows.erase(xdg_surface);
+        configure_windows.erase(shell_surface);
+    }
     if (xdg_toplevel)
         xdg_toplevel_destroy(xdg_toplevel);
     if (xdg_surface)
@@ -628,24 +656,28 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
     // Is this the first window created?
     bool calibrating = !display->height || !display->width;
 
-    if (display->wm_base) {
-        window->xdg_surface =
+    {
+        auto lock = lock_window_geometry();
+        if (display->wm_base) {
+            window->xdg_surface =
                 xdg_wm_base_get_xdg_surface(display->wm_base, window->surface);
-        assert(window->xdg_surface);
-        xdg_surface_add_listener(window->xdg_surface,
-                                     &xdg_surface_listener, window.get());
+            assert(window->xdg_surface);
+            configure_windows.emplace(window->xdg_surface, window.get());
+            xdg_surface_add_listener(window->xdg_surface, &xdg_surface_listener, window.get());
 
-        window->xdg_toplevel = xdg_surface_get_toplevel(window->xdg_surface);
-        assert(window->xdg_toplevel);
-        xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window.get());
-    } else if (display->shell) {
-        window->shell_surface =
-            wl_shell_get_shell_surface(display->shell, window->surface);
-        assert(window->shell_surface);
-        wl_shell_surface_add_listener(window->shell_surface, &shell_surface_listener, window.get());
-        wl_shell_surface_set_toplevel(window->shell_surface);
-    } else {
-        abort();
+            window->xdg_toplevel = xdg_surface_get_toplevel(window->xdg_surface);
+            assert(window->xdg_toplevel);
+            configure_windows.emplace(window->xdg_toplevel, window.get());
+            xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window.get());
+        } else if (display->shell) {
+            window->shell_surface = wl_shell_get_shell_surface(display->shell, window->surface);
+            assert(window->shell_surface);
+            configure_windows.emplace(window->shell_surface, window.get());
+            wl_shell_surface_add_listener(window->shell_surface, &shell_surface_listener, window.get());
+            wl_shell_surface_set_toplevel(window->shell_surface);
+        } else {
+            abort();
+        }
     }
 
     if (display->isMaximized || calibrating) {
@@ -706,21 +738,16 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
             window->set_maximize(false);
     }
 
-    if (display->wm_base)
-        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
-
-    struct wl_region *region = wl_compositor_create_region(display->compositor);
+    auto lock = lock_window_geometry();
+    auto resize_lock = lock_resize(display);
+    window->opaque_background = color.a == 255;
     if (color.a == 0) {
+        struct wl_region *region = wl_compositor_create_region(display->compositor);
         wl_surface_set_input_region(window->surface, region);
         if (display->system_version >= 33)
             window->input_region = region;
         else
             wl_region_destroy(region);
-    }
-    if (color.a == 255) {
-        wl_region_add(region, 0, 0, display->width, display->height);
-        wl_surface_set_opaque_region(window->surface, region);
-        wl_region_destroy(region);
     }
 
     // TODO: Fix background when viewport is not supported
@@ -730,6 +757,7 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
         property_get_bool("persist.waydroid.no_background_subsurface", false)) {
         window->dedicated_background_surface = false;
         window->layers.emplace_back(window->surface, window->viewport);
+        window->set_geometry(display->width, display->height);
         wl_shm_pool_destroy(pool);
         wl_surface_commit(window->surface);
         return window;
@@ -737,8 +765,15 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
         /* If we do not use subsurfaces for compositing create at least one for the window content
          * This surface should be desync so that we don't need to send commits for the background surface.
          * Since the surface's position will always be (0,0) committing the parent surface is not required then*/
-        window->create_new_layer();
-        wl_subsurface_set_desync(window->layers[0].subsurface);
+        auto &layer = window->create_new_layer();
+        wl_subsurface_set_desync(layer.subsurface);
+        // Full UI in the default configuration has one desynchronized framebuffer.
+        // Leave app windows and composited/synchronized layer trees to hwc_set().
+        if (window->appID == "Waydroid" && color.a == 255 &&
+            !property_get_bool("persist.waydroid.cursor_on_subsurface", false)) {
+            window->framebuffer_surface = layer.surface;
+            window->framebuffer_viewport = layer.viewport;
+        }
     }
 
     uint32_t *buf = (uint32_t*)shm_data;
@@ -749,10 +784,40 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
     wl_surface_attach(window->surface, window->bg_buffer, 0, 0);
     wl_surface_damage(window->surface, 0, 0, INT32_MAX, INT32_MAX);
     wp_viewport_set_source(window->viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
-    wp_viewport_set_destination(window->viewport, display->width, display->height);
+    window->set_geometry(display->width, display->height);
     wl_surface_commit(window->surface);
 
     return window;
+}
+
+// Both creation and configure use the same surface-local rectangle. The
+// viewport destination is double-buffered, as are xdg geometry and opacity.
+void window::set_geometry(int32_t width, int32_t height) {
+    if (width <= 0 || height <= 0 || (width == geometry_width && height == geometry_height))
+        return;
+
+    const bool resizing = geometry_width > 0;
+    geometry_width = width;
+    geometry_height = height;
+    if (xdg_surface)
+        xdg_surface_set_window_geometry(xdg_surface, 0, 0, width, height);
+    if (bg_buffer && viewport)
+        wp_viewport_set_destination(viewport, width, height);
+    if (opaque_background) {
+        struct wl_region *region = wl_compositor_create_region(display->compositor);
+        wl_region_add(region, 0, 0, width, height);
+        wl_surface_set_opaque_region(surface, region);
+        wl_region_destroy(region);
+    }
+    if (resizing && framebuffer_viewport) {
+        // Weston kiosk-shell centers the root and its immediate subsurfaces
+        // using their combined bounds at the root commit. On a shrink, resize
+        // the existing framebuffer first so the old child size cannot skew
+        // centering while Android is still delivering its previous resolution.
+        wp_viewport_set_destination(framebuffer_viewport, width, height);
+        wl_surface_commit(framebuffer_surface);
+        wl_surface_commit(surface);
+    }
 }
 
 surface_context::surface_context(wl_surface *surface, wp_viewport *viewport) : surface(surface), viewport(viewport) {}

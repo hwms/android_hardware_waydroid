@@ -393,6 +393,9 @@ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 
         return -1;
     }
 
+    // A shell configure can resize and commit the existing desynchronized
+    // framebuffer. Keep that transaction separate from the next Android frame.
+    auto geometry_lock = window->framebuffer_viewport ? lock_window_geometry() : std::unique_lock<std::mutex>();
     auto &window_layer = window->get_next_layer();
 
     double scale_x, scale_y;
@@ -504,6 +507,7 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
     mode->post_processing(pdev, contents);
 
     for (auto& [key, window] : pdev->display->windows) {
+        auto geometry_lock = lock_window_geometry();
         if (window->input_region) {
             wl_surface_set_input_region(window->surface, window->input_region);
         }
