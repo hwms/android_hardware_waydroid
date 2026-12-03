@@ -514,10 +514,10 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
     sw_sync_timeline_inc(pdev->timeline_fd, 1);
     contents->retireFenceFd = sw_sync_fence_create(pdev->timeline_fd, "hwc_contents_release", ++pdev->next_sync_point);
 
-    if (pdev->display->needHotplug && pdev->procs && pdev->procs->hotplug) {
-        pdev->procs->hotplug(pdev->procs, 0, 1);
+    const auto *procs = pdev->display->procs.load();
+    if (procs && procs->hotplug && publish_resize_hotplug(pdev->display)) {
+        procs->hotplug(procs, 0, 1);
         pdev->display->buffer_map.clear();
-        pdev->display->needHotplug = false;
     }
     return 0;
 }
@@ -572,7 +572,7 @@ static void hwc_register_procs(struct hwc_composer_device_1* dev,
     auto *pdev = static_cast<waydroid_hwc_composer_device_1 *>(dev);
     pdev->procs = procs;
 
-    pdev->display->procs = procs;
+    pdev->display->procs.store(procs);
 }
 
 static int hwc_get_display_configs(struct hwc_composer_device_1* dev __unused,
@@ -591,28 +591,22 @@ static int hwc_get_display_configs(struct hwc_composer_device_1* dev __unused,
 }
 
 static int32_t hwc_attribute(struct waydroid_hwc_composer_device_1* pdev,
-                             const uint32_t attribute) {
+                             const uint32_t attribute, waydroid::ResizeMode mode) {
     char property[PROPERTY_VALUE_MAX];
-    int width = floor(pdev->display->width * pdev->display->scale);
-    int height = floor(pdev->display->height * pdev->display->scale);
     int density = 180;
 
     switch(attribute) {
         case HWC_DISPLAY_VSYNC_PERIOD:
             return pdev->vsync_period_ns;
         case HWC_DISPLAY_WIDTH: {
-            if (property_get("persist.waydroid.width_padding", property, nullptr) > 0)
-                width -= atoi(property);
-            std::string width_str = std::to_string(width);
+            std::string width_str = std::to_string(mode.width);
             property_set("waydroid.display_width", width_str.c_str());
-            return width;
+            return mode.width;
         }
         case HWC_DISPLAY_HEIGHT: {
-            if (property_get("persist.waydroid.height_padding", property, nullptr) > 0)
-                height -= atoi(property);
-            std::string height_str = std::to_string(height);
+            std::string height_str = std::to_string(mode.height);
             property_set("waydroid.display_height", height_str.c_str());
-            return height;
+            return mode.height;
         }
         case HWC_DISPLAY_DPI_X:
         case HWC_DISPLAY_DPI_Y:
@@ -631,9 +625,10 @@ static int hwc_get_display_attributes(struct hwc_composer_device_1* dev,
                                       int disp, uint32_t config __unused,
                                       const uint32_t* attributes, int32_t* values) {
     auto *pdev = static_cast<waydroid_hwc_composer_device_1 *>(dev);
+    const auto mode = advertised_display_mode(pdev->display);
     for (int i = 0; attributes[i] != HWC_DISPLAY_NO_ATTRIBUTE; i++) {
         if (disp == HWC_DISPLAY_PRIMARY) {
-            values[i] = hwc_attribute(pdev, attributes[i]);
+            values[i] = hwc_attribute(pdev, attributes[i], mode);
             if (values[i] == -EINVAL) {
                 return -EINVAL;
             }

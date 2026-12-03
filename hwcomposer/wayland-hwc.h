@@ -64,6 +64,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "resize-hotplug.h"
+
 using ::android::sp;
 using ::vendor::waydroid::task::V1_0::IWaydroidTask;
 
@@ -389,8 +391,8 @@ struct display {
     bool isMaximized;
     sp<IWaydroidTask> task;
 
-    const hwc_procs_t *procs;
-    bool needHotplug;
+    std::atomic<const hwc_procs_t *> procs{nullptr};
+    waydroid::ResizeHotplugQueue resize_hotplug;
 
     // persist.waydroid.resize_interval_ms: minimum time between resize hotplugs, 150 by default; 0 disables
     int resize_interval_ms;
@@ -398,9 +400,6 @@ struct display {
     std::mutex hotplug_mutex;
     bool hotplug_pending;
     std::chrono::steady_clock::time_point last_hotplug;
-    // The size Android was last given
-    int hotplug_width;
-    int hotplug_height;
 
     // Android pixels per surface unit while the last frame is stretched over a resized window
     std::mutex content_scale_mutex;
@@ -412,6 +411,9 @@ struct display {
 
 void
 effective_scale(struct display *display, double *scale_x, double *scale_y);
+
+bool publish_resize_hotplug(struct display *display);
+waydroid::ResizeMode advertised_display_mode(struct display *display);
 
 void
 handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,

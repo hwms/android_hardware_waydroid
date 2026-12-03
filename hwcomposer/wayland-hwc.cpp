@@ -157,13 +157,20 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
     display->height = height;
 }
 
+static waydroid::ResizeMode
+window_pixel_mode(const struct display *display) {
+    return {
+        static_cast<int>(floor(display->width * display->scale)) - property_get_int32("persist.waydroid.width_padding", 0),
+        static_cast<int>(floor(display->height * display->scale)) - property_get_int32("persist.waydroid.height_padding", 0),
+    };
+}
+
 static void
 update_window_pixel_size(struct display *display) {
-    int width = floor(display->width * display->scale) - property_get_int32("persist.waydroid.width_padding", 0);
-    int height = floor(display->height * display->scale) - property_get_int32("persist.waydroid.height_padding", 0);
+    const auto mode = window_pixel_mode(display);
     std::scoped_lock lock(display->content_scale_mutex);
-    display->window_pixel_width = width;
-    display->window_pixel_height = height;
+    display->window_pixel_width = mode.width;
+    display->window_pixel_height = mode.height;
 }
 
 void
@@ -196,32 +203,25 @@ finished_calibrating(struct display *d)
     auto lock = lock_resize(d);
     choose_width_height(d, d->req_width, d->req_height);
     update_window_pixel_size(d);
-    d->hotplug_width = d->width;
-    d->hotplug_height = d->height;
+    d->resize_hotplug.initialize(window_pixel_mode(d));
 }
 
 static void
 invalidate(struct display *display) {
-    if (display->procs && display->procs->invalidate)
-        display->procs->invalidate(display->procs);
+    const auto *procs = display->procs.load();
+    if (procs && procs->invalidate)
+        procs->invalidate(procs);
 }
 
 // Sets up a hotplug for the next hwc_set(); the caller invalidates
 static void
 mark_hotplug(struct display *display) {
+    const auto mode = window_pixel_mode(display);
     if (display->touch) {
-        char property[PROPERTY_VALUE_MAX];
-        int width = floor(display->width * display->scale);
-        int height = floor(display->height * display->scale);
-
-        if (property_get("persist.waydroid.width_padding", property, nullptr) > 0)
-            width -= atoi(property);
-        std::string width_str = std::to_string(width);
+        std::string width_str = std::to_string(mode.width);
         property_set("waydroid.display_width", width_str.c_str());
 
-        if (property_get("persist.waydroid.height_padding", property, nullptr) > 0)
-            height -= atoi(property);
-        std::string height_str = std::to_string(height);
+        std::string height_str = std::to_string(mode.height);
         property_set("waydroid.display_height", height_str.c_str());
 
         display->input_fd[INPUT_TOUCH] = -1;
@@ -229,20 +229,27 @@ mark_hotplug(struct display *display) {
         mkfifo(INPUT_PIPE_NAME[INPUT_TOUCH], S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
         chown(INPUT_PIPE_NAME[INPUT_TOUCH], 1000, 1000);
     }
-    display->hotplug_width = display->width;
-    display->hotplug_height = display->height;
-    if (display->procs && display->procs->invalidate)
-        display->needHotplug = true;
+    display->resize_hotplug.enqueue(mode);
 }
 
 // Configures also arrive on the HWC thread, through wl_display_roundtrip() in window::create(), so
-// size updates and the hotplug decision hold hotplug_mutex whenever the timer can run
+// serialize the size and the notification handoff, even with throttling disabled.
 static std::unique_lock<std::mutex>
 lock_resize(struct display *display) {
-    std::unique_lock lock(display->hotplug_mutex, std::defer_lock);
-    if (display->hotplug_timer_fd >= 0)
-        lock.lock();
-    return lock;
+    return std::unique_lock(display->hotplug_mutex);
+}
+
+bool publish_resize_hotplug(struct display *display) {
+    auto lock = lock_resize(display);
+    // Consume first. A configure from either thread during the callback must
+    // not be cleared by its return, and must not change its advertised mode.
+    return display->resize_hotplug.publish_next();
+}
+
+waydroid::ResizeMode advertised_display_mode(struct display *display) {
+    auto lock = lock_resize(display);
+    const auto advertised = display->resize_hotplug.advertised();
+    return advertised ? *advertised : window_pixel_mode(display);
 }
 
 // Within resize_interval_ms of the last hotplug, defer to one trailing hotplug with the latest size.
@@ -288,8 +295,8 @@ handle_hotplug_timer(struct display *display) {
         if (read(display->hotplug_timer_fd, &expirations, sizeof(expirations)) < 0 || !display->hotplug_pending)
             return;
         display->hotplug_pending = false;
-        // The size went back to the one Android has
-        if (display->width == display->hotplug_width && display->height == display->hotplug_height)
+        // Suppress only an already advertised or still queued immutable mode.
+        if (display->resize_hotplug.will_report(window_pixel_mode(display)))
             return;
         display->last_hotplug = std::chrono::steady_clock::now();
         mark_hotplug(display);
@@ -311,12 +318,11 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
 		return;
 	}
 
-    display->req_width = width;
-    display->req_height = height;
-
     bool refresh = false;
     {
         auto lock = lock_resize(display);
+        display->req_width = width;
+        display->req_height = height;
         if (display->height && display->width) {
             int old_width = display->width;
             int old_height = display->height;
@@ -385,16 +391,15 @@ shell_surface_configure(void *data, struct wl_shell_surface *, uint32_t, int32_t
     struct window *window = (struct window *)data;
     struct display *display = window->display;
 
-    if (width > 1 && height > 1) {
-        display->req_width = width;
-        display->req_height = height;
-	}
-
     window->configured = true;
 
     bool refresh = false;
     {
         auto lock = lock_resize(display);
+        if (width > 1 && height > 1) {
+            display->req_width = width;
+            display->req_height = height;
+        }
         if (display->height && display->width && width > 1 && height > 1) {
             int old_width = display->width;
             int old_height = display->height;
